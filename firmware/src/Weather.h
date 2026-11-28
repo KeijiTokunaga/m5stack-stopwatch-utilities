@@ -4,11 +4,11 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <string>
 
 namespace weather {
 constexpr uint32_t refreshMs=30UL*60*1000, retryMs=60000;
-constexpr const char* url="https://api.open-meteo.com/v1/forecast?latitude=34.6937&longitude=135.5023&current=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Asia%2FTokyo&forecast_days=3";
-struct Day { char date[11]{}; float high=0,low=0; int code=0,rain=-1; };
+constexpr const char* url="https://api.open-meteo.com/v1/forecast?latitude=34.6937&longitude=135.5023&current=temperature_2m,weather_code&hourly=weather_code&forecast_days=1&timezone=Asia%2FTokyo";
 struct Forecast {
   bool valid=false;
   uint32_t received=0;
@@ -16,7 +16,7 @@ struct Forecast {
   char localTime[17]{};
   float temperature=0;
   int code=0;
-  Day days[3];
+  int periods[3]={-1,-1,-1};
 };
 inline bool codeValid(int c){
   return (c>=0&&c<=3)||c==45||c==48||c==51||c==53||c==55||c==56||c==57||
@@ -62,23 +62,18 @@ inline bool parse(const char* body,size_t length,uint32_t now,Forecast& result){
   if(!doc["current"]["weather_code"].is<int>())return false;
   next.code=doc["current"]["weather_code"];if(!codeValid(next.code))return false;
   memcpy(next.localTime,stamp,17);
-  auto daily=doc["daily"];
-  for(const char* field:{"time","weather_code","temperature_2m_max","temperature_2m_min","precipitation_probability_max"})
-    if(!daily[field].is<JsonArray>()||daily[field].size()!=3)return false;
-  time_t previous=0;
+  auto times=doc["hourly"]["time"].as<JsonArrayConst>();
+  auto codes=doc["hourly"]["weather_code"].as<JsonArrayConst>();
+  if(times.size()!=24||codes.size()!=24)return false;
+  const time_t midnight=localEpoch(std::string(stamp,10).c_str(),false);
+  for(int i=0;i<24;++i){
+    const char* hour=times[i]|"";
+    if(localEpoch(hour,true)!=midnight+i*3600)return false;
+  }
   for(int i=0;i<3;++i){
-    auto& d=next.days[i];const char* date=daily["time"][i]|"";
-    time_t epoch=localEpoch(date,false);
-    if(!epoch||(i&&epoch-previous!=86400)||(!i&&strncmp(date,stamp,10)))return false;
-    previous=epoch;memcpy(d.date,date,11);
-    if(!temperature(daily["temperature_2m_max"][i],d.high)||!temperature(daily["temperature_2m_min"][i],d.low)||d.low>d.high)return false;
-    if(!daily["weather_code"][i].is<int>())return false;
-    d.code=daily["weather_code"][i];if(!codeValid(d.code))return false;
-    auto rain=daily["precipitation_probability_max"][i];
-    if(!rain.isNull()){
-      if(!rain.is<int>())return false;
-      d.rain=rain;if(d.rain<0||d.rain>100)return false;
-    }
+    auto code=codes[6+i*6];
+    if(!code.is<int>()||!codeValid(code.as<int>()))return false;
+    next.periods[i]=code.as<int>();
   }
   next.valid=true;next.received=now;result=next;return true;
 }
@@ -86,11 +81,14 @@ inline bool stale(const Forecast& f,uint32_t now,time_t epoch){
   return !f.valid||uint32_t(now-f.received)>=refreshMs||
     (epoch>=1700000000&&(epoch-f.observed>7200||f.observed-epoch>3600));
 }
+inline bool sameDay(const Forecast& f,time_t epoch){
+  return f.valid&&epoch>=1700000000&&(f.observed+32400)/86400==(epoch+32400)/86400;
+}
 struct Refresh {
   bool attempted=false;
   uint32_t last=0;
-  bool due(const Forecast& f,uint32_t now,time_t epoch,bool manual=false)const {
-    return (!attempted||uint32_t(now-last)>=retryMs)&&(manual||stale(f,now,epoch));
+  bool due(const Forecast& f,uint32_t now,time_t epoch,bool manual=false,bool woke=false)const {
+    return woke||(!attempted||uint32_t(now-last)>=retryMs)&&(manual||stale(f,now,epoch)||!sameDay(f,epoch));
   }
   void requested(uint32_t now){attempted=true;last=now;}
 };

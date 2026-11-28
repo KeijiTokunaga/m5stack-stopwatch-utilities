@@ -91,6 +91,10 @@ inline void minute(State& s,int64_t epoch){
   else if(++s.meteorTimer>=360){s.meteorTimer=0;s.meteor=1;}
 }
 // Minute-boundary updates preserve physiology across irregular frame rates.
+// Resume without simulating time spent outside the app or powered off.
+inline void resume(State& s,int64_t epoch){
+  if(epoch>=1700000000){s.lastEpoch=epoch;s.clockKnown=true;}
+}
 inline void advance(State& s,int64_t now){
   if(!s.initialized||now<=s.lastEpoch)return;
   while(s.lastEpoch/60<now/60){s.lastEpoch=(s.lastEpoch/60+1)*60;minute(s,s.lastEpoch);if(s.dead){s.lastEpoch=now;return;}}

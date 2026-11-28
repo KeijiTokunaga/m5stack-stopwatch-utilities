@@ -8,6 +8,15 @@ constexpr int64_t noon=1789873200; // tests explicitly set local hour below
 int64_t at(int h){return 20000LL*86400+(h-9)*3600;}
 State adult(){State s;initialize(s,12,at(12));s.stage=Adult;s.completedAdults=1;s.level=3;return s;}
 int main(){
+ State paused;initialize(paused,123,at(12));
+ auto beforePause=paused;
+ resume(paused,at(12)+7*86400);
+ assert(paused.stageAge==beforePause.stageAge&&paused.food==beforePause.food&&paused.joy==beforePause.joy);
+ advance(paused,paused.lastEpoch+1);
+ assert(paused.stageAge==beforePause.stageAge);
+ auto resumedEpoch=paused.lastEpoch;resume(paused,0);assert(paused.lastEpoch==resumedEpoch);
+ advance(paused,resumedEpoch+60);assert(paused.stage==Baby);
+
  State s;initialize(s,5,at(12));assert(valid(s));advance(s,at(12)+60);assert(s.stage==Baby);
  s.food=s.joy=4;s.decay=0;minute(s,at(12));minute(s,at(12));assert(s.food==4);minute(s,at(12));assert(s.food==3);
  s=adult();s.food=s.joy=0;s.viruses=3;s.sleeping=true;auto original=s;for(int i=0;i<30;++i)minute(s,at(23));assert(s.misses==0&&s.sickAge==0&&s.decay==0);

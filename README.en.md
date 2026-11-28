@@ -10,9 +10,9 @@ On the iPhone enable Allow Others to Join and Maximize Compatibility, and keep t
 
 Home is attempted first (8 seconds), then iPhone (8 seconds). Failed connection attempts stop Wi-Fi and retry after 60 seconds while awake. Normal updates are every 5 seconds, every 15 seconds at <=20% battery, manual at <=10%. On battery, dim after 15 seconds and sleep the display/stop networking after 30 seconds without input. Active network calls finish within their timeouts before Wi-Fi turns off. Charging keeps the screen on with 5-second updates. Battery lifetime is not measured.
 
-Hold yellow anywhere to open the eight-app launcher: USD/JPY, Aquarium, Battery, Wi-Fi Settings, Pomodoro, Weather, Paradise, Location. Click yellow to move down, blue to launch, or tap a row. In USD/JPY, short clicks/taps request updates; blue hold or touch hold opens setup. Other screens stop normal quote traffic; Weather and Location use their own network requests only while displayed.
+Hold yellow anywhere to open the nine-app scrollable launcher: USD/JPY, Aquarium, Battery, Wi-Fi Settings, Pomodoro, Weather, Paradise, Location, Steps. The list shows five rows; swipe up/down to scroll one row, click yellow to move down (auto-scrolling into view), click blue or tap a row to launch. In USD/JPY, short clicks/taps request updates; blue hold or touch hold opens setup. Other screens stop normal quote traffic; Weather and Location use their own network requests only while displayed.
 
-Build with `rtk proxy pio run -d firmware`; see README.md for tests, upload commands and official sources. The current firmware identifies itself as `FW v1.5.0` on the Battery screen and in the USB `?` response. Hardware compilation and host tests are verified; actual hotspot connectivity and battery lifetime require physical testing after Wi-Fi setup.
+Build with `rtk proxy pio run -d firmware`; see README.md for tests, upload commands and official sources. The current firmware identifies itself as `FW v1.6.6` on the Battery screen and in the USB `?` response. Hardware compilation and host tests are verified; actual hotspot connectivity and battery lifetime require physical testing after Wi-Fi setup.
 
 On 2026-09-12, v1.1.1 passed the board build, existing host tests, USB upload and flash hash verification. Device serial diagnostics confirmed boot, home Wi-Fi, HTTPS HTTP 200/API status 5, and restoration to 80MHz. Live quotes remain unverified during API maintenance. Visual display, iPhone hotspot and battery lifetime remain unverified. These are historical v1.1.1 results. Open Battery from the launcher to see the installed version.
 
@@ -44,4 +44,36 @@ Location is the sixth app. After explicit consent, it sends nearby Wi-Fi BSSIDs,
 
 ## v1.5.0
 
-Weather and Paradise from the previous integrated firmware are combined with Location in one eight-app build. Paradise includes care, growth, generations, mini games and dual-slot persistence; see `docs/paradise.md` (Japanese) for its controls and scope.
+Weather and Paradise from the previous integrated firmware are combined with Location in one build. Paradise includes care, growth, generations, mini games and dual-slot persistence; see `docs/paradise.md` (Japanese) for its controls and scope.
+
+## Steps and scrolling app list (v1.6.0)
+
+Hold yellow → Apps → **Steps**. The list shows five entries; swipe up/down to scroll one row. Yellow advances the selection and scrolls it into view; blue or a row tap opens the app.
+
+Steps shows the cumulative count since reset. Counting continues in other apps and with the display off. Hold blue to reset. The count is saved every 60 seconds and on reset, then restored on reboot. Sudden power loss can lose approximately the last 60 seconds; no counting occurs while powered off. Sensor/storage failures appear on screen.
+
+The pocket detector adapts its amplitude threshold and step interval to the incoming signal. A positive and negative half-wave and four rhythm-consistent candidates confirm a walking bout. Tap yellow to cycle sensitivity NORMAL → LOW → HIGH (saved across reboots). Cadence is displayed while walking.
+
+See [research, algorithm and personal validation procedure (Japanese)](docs/steps-algorithm.md) and [validation notes](docs/steps-validation.md). Height, weight, sex and nationality are not converted into unsupported detection coefficients. Real walking accuracy remains unmeasured; rhythmic shaking can count, and 1–3-step bouts can be missed.
+
+Check: `clang++ -std=c++17 -I firmware/src firmware/test/steps.cpp -o /tmp/steps-test && /tmp/steps-test`.
+
+## v1.6.1 — Simple weather and power saving
+
+Weather removes date and three-day forecasts and fetches current/today conditions only. Even while charging, dim after 15 idle seconds and turn the display off after 30 seconds. Weather requests and Wi-Fi stop while asleep; touch or a button wakes the display and requests fresh data, bypassing the 60-second retry limit. Ordinary tap/button refresh remains limited to once per minute, automatic refresh to 30 minutes while visible. Steps and timers continue. In-flight requests may take until timeout to finish.
+
+## v1.6.3 — Morning, noon and evening weather
+
+Three large icons beneath the clock show today’s hourly model forecast for 06:00, 12:00 and 18:00 JST, left to right, without labels. These are forecasts, not observation history. Only one day is fetched; yesterday’s icons are hidden and refreshed. Existing 30-second display sleep, touch-wake refresh and stationary pedometer polling remain. USB command `W` opens Weather.
+
+## v1.6.4 — Larger weather clock
+
+Removed the temperature display and enlarged the clock by 1.5×. Morning/noon/evening icons retain their shape, size and position.
+
+## v1.6.5 — Pause Paradise outside its app
+
+Paradise loads on first launch and saves once when leaving. Growth, periodic saves, alerts and minigames stop outside the app. Reopening returns home without simulating the closed or powered-off period; unfinished minigames are discarded. Display sleep while Paradise remains selected still allows growth.
+
+## v1.6.6 — Wi-Fi setup timer fix & 9-app integration
+
+Fixed a `uint32_t` underflow where `startPortal()` recorded `portalStarted = millis()` after `now = millis()` at the top of `loop()`, causing `now - portalStarted >= 120000` to immediately exit Wi-Fi Settings back to the Apps menu (and a matching `Energy::brightness()` underflow after `stopPortal()`). Integrated v1.6.0–v1.6.5 (Steps, scrollable launcher, Weather face, Paradise background pause) alongside Location and `proxy/` in a nine-app scrollable build (`FW v1.6.6`).

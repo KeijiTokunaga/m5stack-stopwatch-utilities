@@ -18,6 +18,7 @@ int main() {
   t.skip(); assert(t.phase == Pomodoro::Focus);
   t.skip(); assert(t.completed == 4 && t.phase == Pomodoro::ShortBreak);
   t.reset(); assert(!t.running && t.remaining == 300000);
+  // Both reset operations stop running timers, including either break type.
   for (uint8_t phase = 0; phase <= Pomodoro::LongBreak; ++phase) {
     Pomodoro current;
     assert(current.restore(phase, 12345, 7));
@@ -32,6 +33,13 @@ int main() {
     current.resetAll();
     assert(current.phase == Pomodoro::Focus && current.completed == 0);
     assert(!current.running && current.remaining == 1500000);
+    current.toggle(20000000);
+    assert(!current.tick(20001000) && current.remaining == 1499000);
+    Pomodoro restored;
+    current.resetAll();
+    assert(restored.restore(current.phase, current.remaining, current.completed));
+    assert(restored.phase == Pomodoro::Focus && restored.completed == 0);
+    assert(!restored.running && restored.remaining == 1500000);
   }
   Pomodoro wrap;
   wrap.toggle(0xFFFFFF00); wrap.tick(744);
