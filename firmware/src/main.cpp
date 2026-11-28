@@ -2,6 +2,8 @@
 #include <M5Unified.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <DNSServer.h>
+#include <esp_wifi.h>
 #include <Preferences.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -46,6 +48,7 @@ void saveSteps(uint32_t now){
 }
 uint32_t lastMotionSample=0;
 WebServer server(80);
+DNSServer dnsServer;
 struct Network {String ssid,pass;};
 Network networks[2];
 QueueHandle_t quotes;
@@ -74,8 +77,8 @@ String locationProxy,locationToken;
 location::Fix currentFix;
 uint8_t* mapJpeg=nullptr;size_t mapJpegSize=0;
 int level=-1,appliedBrightness=-1;
-String apPassword;
-uint32_t lastFrame=0,lastBattery=0,lastRequest=0,restartAt=0;
+String apSsid,apPassword;
+uint32_t lastFrame=0,lastBattery=0,lastRequest=0,restartAt=0,portalSavedCpu=80;
 float history[120];int historyCount=0;
 uint16_t rgb(int r,int g,int b){return M5.Display.color565(r,g,b);}
 
@@ -149,13 +152,32 @@ void configurePortal(){
     if(bytes!=encoded.length()){server.send(500,"text/plain","Storage error");return;}
     server.send(200,"text/plain; charset=utf-8","保存しました。再起動後、iPhoneのインターネット共有をオンにしてください。");restartAt=millis()+1500;
   });
+  server.on("/favicon.ico",[](){server.send(204);});
+  server.onNotFound([](){
+    if(!setupMode){server.send(404,"text/plain","Not found");return;}
+    server.sendHeader("Location","http://192.168.4.1/",true);
+    server.send(302,"text/plain","");
+  });
 }
 void startPortal(){
+  portalSavedCpu=getCpuFrequencyMhz();setCpuFrequencyMhz(240);
+  char ssid[20];snprintf(ssid,sizeof(ssid),"StopWatch-FX-%04lx",(unsigned long)(esp_random()&0xffffu));apSsid=ssid;
   char pass[33];snprintf(pass,sizeof(pass),"%08lx%08lx%08lx%08lx",(unsigned long)esp_random(),(unsigned long)esp_random(),(unsigned long)esp_random(),(unsigned long)esp_random());apPassword=pass;
-  WiFi.mode(WIFI_AP);WiFi.softAP("StopWatch-FX",apPassword.c_str());server.begin();
+  WiFi.mode(WIFI_AP);WiFi.setSleep(false);
+  IPAddress apIP(192,168,4,1);
+  WiFi.softAPConfig(apIP,apIP,IPAddress(255,255,255,0));
+  bool ok=WiFi.softAP(apSsid.c_str(),apPassword.c_str(),6,0,4);
+  esp_wifi_set_bandwidth(WIFI_IF_AP,WIFI_BW_HT20);
+  dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
+  dnsServer.start(53,"*",apIP);
+  server.begin();
   portalTimer.start(millis());setupMode=true;setupPending=false;
+  Serial.printf("PORTAL start ok=%d ssid=%s ip=%s ch=%d\n",ok,apSsid.c_str(),WiFi.softAPIP().toString().c_str(),WiFi.channel());
 }
-void stopPortal(){server.stop();WiFi.softAPdisconnect(true);WiFi.mode(WIFI_OFF);portalTimer.stop();setupMode=false;energy.wake(millis());}
+void stopPortal(){
+  dnsServer.stop();server.stop();WiFi.softAPdisconnect(true);WiFi.mode(WIFI_OFF);
+  setCpuFrequencyMhz(portalSavedCpu);portalTimer.stop();setupMode=false;energy.wake(millis());
+}
 bool waitConnected(uint32_t limit){
   uint32_t start=millis();
   while(wantNetwork&&WiFi.status()!=WL_CONNECTED&&millis()-start<limit)vTaskDelay(pdMS_TO_TICKS(100));
@@ -388,7 +410,7 @@ void render() {
       label("YELLOW / TAP: UPDATE",399,2,rgb(231,203,100));
     }
   } else if(setupMode) {
-    label("Wi-Fi SETUP",100,4);label("Connect to StopWatch-FX",160);
+    label("Wi-Fi SETUP",100,4);label("Connect to "+apSsid,160);
     label("Password: "+apPassword,205,2);label("Open in your browser",260);
     label("http://192.168.4.1",300,4);label("2.4 GHz Wi-Fi only",350);
   } else if(setupPending) {
@@ -448,7 +470,13 @@ void setup(){
     for(int i=0;i<2;i++){networks[i].ssid=doc["networks"][i]["ssid"]|"";networks[i].pass=doc["networks"][i]["pass"]|"";}
     locationProxy=doc["location"]["proxy"]|"";locationToken=doc["location"]["token"]|"";locationConsent=doc["location"]["consent"]|false;
   }else{networks[0].ssid=prefs.getString("ssid");networks[0].pass=prefs.getString("pass");}
-  prefs.end();configurePortal();energy.wake(millis());fetchRequested=true;
+  prefs.end();
+  WiFi.onEvent([](WiFiEvent_t event,WiFiEventInfo_t info){
+    if(event==ARDUINO_EVENT_WIFI_AP_STACONNECTED)Serial.printf("PORTAL sta+ aid=%u\n",info.wifi_ap_staconnected.aid);
+    else if(event==ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED)Serial.printf("PORTAL ip=%s\n",IPAddress(info.wifi_ap_staipassigned.ip.addr).toString().c_str());
+    else if(event==ARDUINO_EVENT_WIFI_AP_STADISCONNECTED)Serial.printf("PORTAL sta- aid=%u\n",info.wifi_ap_stadisconnected.aid);
+  });
+  configurePortal();energy.wake(millis());fetchRequested=true;
   if(xTaskCreatePinnedToCore(networkTask,"forex",12288,nullptr,1,nullptr,0)!=pdPASS){ready=false;M5.Display.drawString("Network task failed",100,233);return;}
   if(networks[0].ssid.isEmpty()&&networks[1].ssid.isEmpty())requestSetup();
   Serial.printf("STOPWATCH FX HOTSPOT v%s ready\n",kFirmwareVersion);
@@ -509,7 +537,11 @@ void loop(){
   }else if((screens.dollar()||screens.weather())&&(blueHeld||touch.wasHold())){requestSetup();consumed=true;}
   if(screens.weather()&&wasOff&&interaction)weatherWakePending=true;
   if(setupPending&&offAck==offTicket){startPortal();now=millis();}
-  else if(setupMode){server.handleClient();now=millis();if(portalTimer.expired(now)){stopPortal();now=millis();screens.openMenu();}}
+  else if(setupMode){
+    dnsServer.processNextRequest();server.handleClient();now=millis();
+    if(WiFi.softAPgetStationNum()>0)portalTimer.touch(now);
+    if(portalTimer.expired(now)){stopPortal();now=millis();screens.openMenu();}
+  }
   bool screenChanged=old!=screens.app||wasMenu!=screens.menu||wasSetup!=setupMode;
   if(screenChanged&&old==aquarium::App::Location&&!screens.location()){
     xSemaphoreTake(mapMutex,portMAX_DELAY);free(mapJpeg);mapJpeg=nullptr;mapJpegSize=0;xSemaphoreGive(mapMutex);
@@ -570,5 +602,5 @@ void loop(){
     }
     else if(command=='?')Serial.printf("FX HOTSPOT version=%s wifi=%d network=%d state=%d quote=%d battery=%d charging=%d brightness=%d screen=%s heap=%u http=%d api=%d cpu=%u weather=%d weather_http=%d pet_stage=%u pet_level=%u pet_saved=%u steps=%u steps_saved=%u step_spm=%u step_gate=%.3f step_sensitivity=%u step_eco=%d step_poll_ms=%u\n",kFirmwareVersion,WiFi.getMode()!=WIFI_OFF,selectedNetwork.load(),networkState.load(),quote.received!=0,level,charging,appliedBrightness,screens.name(),ESP.getFreeHeap(),lastHttpStatus.load(),lastApiStatus.load(),getCpuFrequencyMhz(),forecast.valid,weatherHttp.load(),paradise::state.stage,paradise::state.level,paradise::sequence,steps.count,savedSteps,steps.cadence(now),steps.threshold(),steps.sensitivity(),stepIdle.eco,stepIdle.interval());
   }
-  delay(screens.tank()?medaka::energy.loopDelay():20);
+  delay(screens.tank()?medaka::energy.loopDelay():(setupMode?2:20));
 }

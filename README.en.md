@@ -4,7 +4,7 @@
 
 The C152 fetches quotes directly over Wi-Fi. At home it uses the saved home network; outside it can use the iPhone's Personal Hotspot. No iOS app, Expo Go, BLE relay or development signing is needed. Current firmware is in `firmware/`.
 
-Hold blue to configure up to two networks. Join the device's `StopWatch-FX` network with its displayed password, then open `http://192.168.4.1`. Save the home SSID/password and iPhone name/hotspot password. At least one network is required. Blank password retains the password for an unchanged SSID; blank SSID removes that slot. Setup expires after two minutes.
+Hold blue to configure up to two networks. Join the device's `StopWatch-FX-XXXX` network (unique per session) with its displayed password, then open `http://192.168.4.1` (or use the captive portal popup). Save the home SSID/password and iPhone name/hotspot password. At least one network is required. Blank password retains the password for an unchanged SSID; blank SSID removes that slot. Setup expires after two minutes without a connected client.
 
 On the iPhone enable Allow Others to Join and Maximize Compatibility, and keep the Personal Hotspot settings screen open until connected. The device cannot remotely enable the hotspot through Apple's Instant Hotspot mechanism.
 
@@ -12,7 +12,7 @@ Home is attempted first (8 seconds), then iPhone (8 seconds). Failed connection 
 
 Hold yellow anywhere to open the nine-app scrollable launcher: USD/JPY, Aquarium, Battery, Wi-Fi Settings, Pomodoro, Weather, Paradise, Location, Steps. The list shows five rows; swipe up/down to scroll one row, click yellow to move down (auto-scrolling into view), click blue or tap a row to launch. In USD/JPY, short clicks/taps request updates; blue hold or touch hold opens setup. Other screens stop normal quote traffic; Weather and Location use their own network requests only while displayed.
 
-Build with `rtk proxy pio run -d firmware`; see README.md for tests, upload commands and official sources. The current firmware identifies itself as `FW v1.6.6` on the Battery screen and in the USB `?` response. Hardware compilation and host tests are verified; actual hotspot connectivity and battery lifetime require physical testing after Wi-Fi setup.
+Build with `rtk proxy pio run -d firmware`; see README.md for tests, upload commands and official sources. The current firmware identifies itself as `FW v1.6.7` on the Battery screen and in the USB `?` response. Hardware compilation and host tests are verified; actual hotspot connectivity and battery lifetime require physical testing after Wi-Fi setup.
 
 On 2026-09-12, v1.1.1 passed the board build, existing host tests, USB upload and flash hash verification. Device serial diagnostics confirmed boot, home Wi-Fi, HTTPS HTTP 200/API status 5, and restoration to 80MHz. Live quotes remain unverified during API maintenance. Visual display, iPhone hotspot and battery lifetime remain unverified. These are historical v1.1.1 results. Open Battery from the launcher to see the installed version.
 
@@ -77,3 +77,7 @@ Paradise loads on first launch and saves once when leaving. Growth, periodic sav
 ## v1.6.6 — Wi-Fi setup timer fix & 9-app integration
 
 Fixed a `uint32_t` underflow where `startPortal()` recorded `portalStarted = millis()` after `now = millis()` at the top of `loop()`, causing `now - portalStarted >= 120000` to immediately exit Wi-Fi Settings back to the Apps menu (and a matching `Energy::brightness()` underflow after `stopPortal()`). Integrated v1.6.0–v1.6.5 (Steps, scrollable launcher, Weather face, Paradise background pause) alongside Location and `proxy/` in a nine-app scrollable build (`FW v1.6.6`).
+
+## v1.6.7 — SoftAP compatibility & captive portal
+
+Fixed macOS/client join failures and `http://192.168.4.1` hangs when opening Wi-Fi setup. The setup AP now uses a session-unique SSID (`StopWatch-FX-XXXX`) to avoid stale Keychain credentials, fixes Channel 6 with 20 MHz bandwidth (`WIFI_BW_HT20`) and explicit `192.168.4.1` subnet configuration, disables Wi-Fi sleep and raises CPU to 240 MHz during setup, serves wildcard DNS + HTTP 302 captive-portal redirects (`DNSServer`), and keeps `PortalTimer` alive while a station remains connected (`FW v1.6.7`).

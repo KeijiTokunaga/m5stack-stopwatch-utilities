@@ -5,6 +5,7 @@ struct PortalTimer {
   uint32_t started=0;
   bool active=false;
   void start(uint32_t now){started=now;active=true;}
+  void touch(uint32_t now){if(active)started=now;}
   void stop(){active=false;}
   bool expired(uint32_t now) const {
     if(!active)return false;

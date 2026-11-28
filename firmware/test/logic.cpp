@@ -28,6 +28,11 @@ int main(){
  assert(!portal.expired(UINT32_MAX));
  portal.stop();
  assert(!portal.expired(500000));
+ portal.touch(100000);
+ assert(!portal.expired(220000));
+ portal.start(1);
+ portal.touch(100000);
+ assert(!portal.expired(219999)&&portal.expired(220000));
  setenv("TZ","UTC",1);tzset();
  aquarium::Screens s;assert(s.dollar());
  for(int app=0;app<aquarium::Screens::count;++app){
