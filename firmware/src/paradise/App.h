@@ -8,7 +8,7 @@ namespace paradise {
 State state;
 Preferences storage;
 uint32_t sequence=0,lastUpdate=0,lastSave=0,noticeUntil=0;
-bool storageReady=false,saveError=false,corruptSave=false,synced=false;
+bool loaded=false,storageReady=false,saveError=false,corruptSave=false,synced=false;
 String notice;
 int depth=2,selected=0,editPart=0,nameLetter=0;
 char editedName[17]{};
@@ -28,6 +28,7 @@ void save(){
   if(storage.putBytes(key,&out,sizeof(out))==sizeof(out)){sequence=out.sequence;saveError=false;lastSave=millis();}else saveError=true;
 }
 void begin(){
+  loaded=true;
   storageReady=storage.begin("paradise",false);saveError=!storageReady;
   Snapshot a{},b{};a.version=b.version=0;
   size_t la=storageReady?storage.getBytesLength("slot0"):0,lb=storageReady?storage.getBytesLength("slot1"):0;
@@ -36,7 +37,16 @@ void begin(){
   synced=state.clockKnown;lastUpdate=millis();lastSave=lastUpdate;
 }
 int64_t now(){return state.lastEpoch?state.lastEpoch:time(nullptr)>=1700000000?time(nullptr):20000LL*86400+3*3600;}
-void enter(){page=Home;selected=0;}
+void enter(){
+  if(!loaded)begin();
+  page=Home;selected=0;game.done=true;noticeUntil=0;
+  int64_t epoch=time(nullptr);resume(state,epoch);synced=epoch>=1700000000;
+  lastUpdate=lastSave=millis();
+}
+void leave(){
+  save();game.done=true;page=Home;
+  if(!::pomodoro::alarmActive)M5.Speaker.stop();
+}
 void open(Page p){page=p;selected=0;}
 void start(){
   auto opts=state;initialize(state,esp_random(),time(nullptr)>=1700000000?time(nullptr):20000LL*86400+3*3600);

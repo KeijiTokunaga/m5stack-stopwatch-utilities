@@ -1,4 +1,5 @@
 #include "Weather.h"
+#include "Energy.h"
 #include <cassert>
 #include <fstream>
 #include <iterator>
@@ -6,10 +7,25 @@
 #include <cstdio>
 int main(int argc,char** argv){
   setenv("TZ","UTC",1);tzset();
-  std::string body=R"JSON({"latitude":34.7,"longitude":135.5,"generationtime_ms":0.12683868408203125,"utc_offset_seconds":32400,"timezone":"Asia/Tokyo","timezone_abbreviation":"GMT+9","elevation":3.0,"current_units":{"time":"iso8601","interval":"seconds","temperature_2m":"°C","weather_code":"wmo code"},"current":{"time":"2026-09-20T12:00","interval":900,"temperature_2m":27.3,"weather_code":3},"daily_units":{"time":"iso8601","weather_code":"wmo code","temperature_2m_max":"°C","temperature_2m_min":"°C","precipitation_probability_max":"%"},"daily":{"time":["2026-09-20","2026-09-21","2026-09-22"],"weather_code":[3,51,3],"temperature_2m_max":[27.4,27.2,28.2],"temperature_2m_min":[22.4,23.9,20.9],"precipitation_probability_max":[55,44,0]}})JSON";
+  std::string body=R"JSON({"utc_offset_seconds":32400,"current":{"time":"2026-09-20T12:00","temperature_2m":27.3,"weather_code":3}})JSON";
+  JsonDocument hourly;deserializeJson(hourly,body);
+  for(int h=0;h<24;++h){
+    char stamp[17];snprintf(stamp,sizeof(stamp),"2026-09-20T%02d:00",h);
+    hourly["hourly"]["time"].add(stamp);
+    hourly["hourly"]["weather_code"].add(h==6?0:h==12?3:h==18?61:1);
+  }
+  body.clear();serializeJson(hourly,body);
+  Energy energy;energy.wake(100);
+  assert(energy.brightness(30099,50,false)==15);
+  assert(energy.brightness(30100,50,false)==0);
+  energy.wake(30101);assert(energy.brightness(30101,50,false)==80);
+  assert(strstr(weather::url,"daily=")==nullptr);
   weather::Forecast f;
   assert(weather::parse(body.c_str(),body.size(),100,f));
-  assert(f.valid&&f.temperature>27&&f.days[0].rain==55&&f.days[2].rain==0);
+  assert(f.valid&&f.temperature>27&&f.code==3);
+  assert(f.periods[0]==0&&f.periods[1]==3&&f.periods[2]==61);
+  assert(weather::sameDay(f,f.observed));
+  assert(!weather::sameDay(f,f.observed+86400));
   assert(!weather::stale(f,101,f.observed));
   assert(weather::stale(f,100+weather::refreshMs,f.observed));
   assert(weather::stale(f,101,f.observed+7201));
@@ -19,6 +35,7 @@ int main(int argc,char** argv){
   assert(!schedule.due(f,100,f.observed));
   assert(schedule.due(f,100,f.observed,true));schedule.requested(100);
   assert(!schedule.due(f,101,f.observed,true));
+  assert(schedule.due(f,101,f.observed,false,true)); // Wake bypasses retry and fresh cache.
   assert(schedule.due(f,60100,f.observed,true));
   weather::Forecast empty;
   assert(!schedule.due(empty,60100-1,f.observed));
@@ -26,21 +43,24 @@ int main(int argc,char** argv){
   schedule.requested(UINT32_MAX-100);
   assert(!schedule.due(empty,100,f.observed));
   assert(schedule.due(empty,60000,f.observed));
-  JsonDocument doc;assert(!deserializeJson(doc,body));
-  doc["daily"]["precipitation_probability_max"][0]=nullptr;
-  std::string altered;serializeJson(doc,altered);
-  assert(weather::parse(altered.c_str(),altered.size(),200,f)&&f.days[0].rain==-1);
+  std::string altered;
   auto reject=[&](const std::string& bad){
     auto old=f;assert(!weather::parse(bad.c_str(),bad.size(),300,f));
     assert(f.received==old.received&&f.temperature==old.temperature);
   };
-  for(const char* field:{"weather_code","temperature_2m_max","temperature_2m_min","time","precipitation_probability_max"}){
-    deserializeJson(doc,body);doc["daily"].remove(field);altered.clear();serializeJson(doc,altered);reject(altered);
-  }
-  for(const auto& mutation:{std::pair<const char*,const char*>("27.3","null"),{"27.3",R"("27.3")"},{"27.3","999"},{"32400","0"},{"55,44,0","101,44,0"},{"2026-09-21","2026-09-25"},{"2026-09-20T12:00","2026-09-20T25:00"},{"2026-09-22","2026-09-32"}}){
+  for(const auto& mutation:{std::pair<const char*,const char*>("27.3","null"),{"27.3",R"("27.3")"},{"27.3","999"},{"32400","0"},{"2026-09-20T12:00","2026-09-20T25:00"}}){
     altered=body;auto pos=altered.find(mutation.first);assert(pos!=std::string::npos);
     altered.replace(pos,strlen(mutation.first),mutation.second);reject(altered);
   }
+  for(int h:{6,12,18}){
+    JsonDocument bad;deserializeJson(bad,body);bad["hourly"]["weather_code"][h]=nullptr;
+    altered.clear();serializeJson(bad,altered);reject(altered);
+  }
+  JsonDocument bad;deserializeJson(bad,body);
+  bad["hourly"]["time"][6]="2026-09-21T06:00";
+  altered.clear();serializeJson(bad,altered);reject(altered);
+  deserializeJson(bad,body);bad["hourly"]["weather_code"][18]=100;
+  altered.clear();serializeJson(bad,altered);reject(altered);
   reject("{}");reject(body.substr(0,body.size()/2));reject(std::string(12289,' '));
   assert(weather::codeValid(99)&&!weather::codeValid(100));
   assert(std::string(weather::description(95))=="Thunderstorm");

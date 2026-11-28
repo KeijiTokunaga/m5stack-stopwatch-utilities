@@ -12,7 +12,9 @@
 #include "Screens.h"
 #include "Quote.h"
 #include "Energy.h"
+#include "Portal.h"
 #include "MotionWake.h"
+#include "Steps.h"
 #include "Trust.h"
 #include "Location.h"
 #include "LocationTrust.h"
@@ -26,7 +28,22 @@ M5Canvas frame(&M5.Display);
 aquarium::Battery battery;
 aquarium::Screens screens;
 Energy energy;
+PortalTimer portalTimer;
 MotionWake motionWake;
+Steps steps;
+StepIdle stepIdle;
+Preferences stepPrefs;
+bool stepStorage=false,stepSaveFailed=false,imuUpdated=false;
+uint32_t lastStepSample=0,lastStepSave=0,savedSteps=0;
+unsigned savedSensitivity=1;
+void saveSteps(uint32_t now){
+  lastStepSave=now;
+  if(steps.count==savedSteps&&steps.sensitivity()==savedSensitivity&&!stepSaveFailed)return;
+  bool countSaved=stepStorage&&stepPrefs.putUInt("count",steps.count)==sizeof(uint32_t);
+  bool sensitivitySaved=stepStorage&&stepPrefs.putUChar("sensitivity",steps.sensitivity())==sizeof(uint8_t);
+  stepSaveFailed=!countSaved||!sensitivitySaved;
+  if(!stepSaveFailed){savedSteps=steps.count;savedSensitivity=steps.sensitivity();}
+}
 uint32_t lastMotionSample=0;
 WebServer server(80);
 struct Network {String ssid,pass;};
@@ -39,7 +56,7 @@ std::atomic<uint32_t> offTicket{0},offAck{0};
 Quote quote;
 weather::Forecast forecast;
 weather::Refresh weatherRefresh;
-bool weatherDetails=false;
+bool weatherWakePending=false;
 std::atomic<bool> weatherMode{false},weatherBusy{false};
 std::atomic<int> weatherResult{0},weatherHttp{0};
 std::atomic<bool> wantNetwork{false},networkIdle{true},fetchRequested{false};
@@ -58,7 +75,7 @@ location::Fix currentFix;
 uint8_t* mapJpeg=nullptr;size_t mapJpegSize=0;
 int level=-1,appliedBrightness=-1;
 String apPassword;
-uint32_t lastFrame=0,lastBattery=0,lastRequest=0,portalStarted=0,restartAt=0;
+uint32_t lastFrame=0,lastBattery=0,lastRequest=0,restartAt=0;
 float history[120];int historyCount=0;
 uint16_t rgb(int r,int g,int b){return M5.Display.color565(r,g,b);}
 
@@ -78,7 +95,7 @@ void enter(uint32_t now){energy.begin(now);previous=now;accumulator=0;}
 void update(uint32_t now,bool interaction){
   float elapsed=std::min((now-previous)*.001f,.2f);previous=now;
   bool moved=false;
-  if(imu&&M5.Imu.update()){
+  if(imuUpdated){
     auto data=M5.Imu.getImuData();
     moved=energy.motion(data.accel.x,data.accel.y,data.accel.z,data.gyro.x,data.gyro.y,data.gyro.z);
     world.sense(data.accel.x,data.accel.y,data.accel.z,elapsed,data.gyro.x,data.gyro.y,data.gyro.z);
@@ -134,11 +151,11 @@ void configurePortal(){
   });
 }
 void startPortal(){
-  setupMode=true;setupPending=false;portalStarted=millis();
   char pass[33];snprintf(pass,sizeof(pass),"%08lx%08lx%08lx%08lx",(unsigned long)esp_random(),(unsigned long)esp_random(),(unsigned long)esp_random(),(unsigned long)esp_random());apPassword=pass;
   WiFi.mode(WIFI_AP);WiFi.softAP("StopWatch-FX",apPassword.c_str());server.begin();
+  portalTimer.start(millis());setupMode=true;setupPending=false;
 }
-void stopPortal(){server.stop();WiFi.softAPdisconnect(true);WiFi.mode(WIFI_OFF);setupMode=false;energy.wake(millis());}
+void stopPortal(){server.stop();WiFi.softAPdisconnect(true);WiFi.mode(WIFI_OFF);portalTimer.stop();setupMode=false;energy.wake(millis());}
 bool waitConnected(uint32_t limit){
   uint32_t start=millis();
   while(wantNetwork&&WiFi.status()!=WL_CONNECTED&&millis()-start<limit)vTaskDelay(pdMS_TO_TICKS(100));
@@ -153,17 +170,18 @@ bool connectNetwork(){
   }
   WiFi.disconnect(false,false);WiFi.mode(WIFI_OFF);selectedNetwork=-1;networkState=4;return false;
 }
+// TLS key exchange at 80 MHz can starve CPU 0's idle task long enough to
+// trip the watchdog. Restore the idle clock on every exit, after TLS cleanup.
+struct TlsCpuClock {
+  uint32_t previous=getCpuFrequencyMhz();
+  TlsCpuClock(){setCpuFrequencyMhz(240);}
+  ~TlsCpuClock(){setCpuFrequencyMhz(previous);}
+};
 bool getQuote(){
   networkState=3;
   lastHttpStatus=0;lastApiStatus=-1;
   if(time(nullptr)<1700000000){networkState=6;return false;}
-  // TLS key exchange at 80 MHz can starve CPU 0's idle task long enough to
-  // trip the watchdog. Restore the idle clock on every exit, after TLS cleanup.
-  struct TlsCpuClock {
-    uint32_t previous=getCpuFrequencyMhz();
-    TlsCpuClock(){setCpuFrequencyMhz(240);}
-    ~TlsCpuClock(){setCpuFrequencyMhz(previous);}
-  } tlsCpuClock;
+  TlsCpuClock tlsCpuClock;
   WiFiClientSecure client;client.setCACert(ROOT_CA);client.setHandshakeTimeout(4);
   HTTPClient http;http.setConnectTimeout(4000);http.setTimeout(4000);
   bool success=false,maintenance=false;
@@ -183,11 +201,6 @@ bool getQuote(){
   }
   networkState=success?2:maintenance?7:5;return success;
 }
-struct TlsCpuClock {
-  uint32_t previous=getCpuFrequencyMhz();
-  TlsCpuClock(){setCpuFrequencyMhz(240);}
-  ~TlsCpuClock(){setCpuFrequencyMhz(previous);}
-};
 bool locationConfigured(){return locationConsent&&!locationProxy.isEmpty()&&!locationToken.isEmpty();}
 bool getLocation(){
   locationState=2;
@@ -231,16 +244,20 @@ bool getLocation(){
 bool getWeather(){
   weatherResult=1;weatherHttp=0;networkState=3;
   if(time(nullptr)<1700000000){weatherResult=4;networkState=6;return false;}
-  TlsCpuClock clock;
+  TlsCpuClock tlsCpuClock;
   WiFiClientSecure client;client.setCACert(WEATHER_ROOT_CA);client.setHandshakeTimeout(4);
   HTTPClient http;http.setConnectTimeout(4000);http.setTimeout(4000);
   bool success=false;
   if(http.begin(client,weather::url)){
     weatherHttp=http.GET();
     if(weatherHttp==200&&wantNetwork){
+      // HTTPClient decodes chunked responses; this sink bounds allocation.
       struct Body : Stream {
         String text;
-        int available() override{return 0;} int read() override{return -1;} int peek() override{return -1;} void flush() override{}
+        int available() override{return 0;}
+        int read() override{return -1;}
+        int peek() override{return -1;}
+        void flush() override{}
         size_t write(uint8_t c) override{return write(&c,1);}
         size_t write(const uint8_t* data,size_t size) override{
           if(size>12288-text.length())return 0;
@@ -249,7 +266,9 @@ bool getWeather(){
       } body;
       if(http.getSize()<=12288&&http.writeToStream(&body)>0){
         weather::Forecast next;
-        if(weather::parse(body.text.c_str(),body.text.length(),millis(),next)&&wantNetwork){xQueueOverwrite(forecasts,&next);success=true;}
+        if(weather::parse(body.text.c_str(),body.text.length(),millis(),next)&&wantNetwork){
+          xQueueOverwrite(forecasts,&next);success=true;
+        }
       }
     }
     http.end();
@@ -303,15 +322,19 @@ void label(const String& s,int y,int font=2,uint16_t color=0xFFFF) {
 void render() {
   frame.fillSprite(rgb(8,17,26));frame.setTextDatum(middle_center);
   if(screens.menu) {
-    label("APPS",55,4,rgb(150,174,191));
-    const char* names[]={"USD / JPY","Aquarium","Battery","Wi-Fi Settings","Pomodoro","Weather","Paradise","Location"};
-    for(int i=0;i<aquarium::Screens::count;++i){
-      int y=aquarium::Screens::top+i*(aquarium::Screens::rowHeight+aquarium::Screens::rowGap);
+    label("APPS",62,4,rgb(150,174,191));
+    const char* names[]={"USD / JPY","Aquarium","Battery","Wi-Fi Settings","Pomodoro","Weather","Paradise","Location","Steps"};
+    for(int row=0;row<aquarium::Screens::visible&&screens.first+row<aquarium::Screens::count;++row){
+      int i=screens.first+row;
+      int y=aquarium::Screens::top+row*(aquarium::Screens::rowHeight+aquarium::Screens::rowGap);
       frame.fillRoundRect(aquarium::Screens::left,y,aquarium::Screens::width,aquarium::Screens::rowHeight,12,
         i==screens.selected?rgb(36,86,92):rgb(19,35,47));
       frame.setFont(&fonts::Font4);frame.setTextColor(0xFFFF);
       frame.drawString(names[i],233,y+aquarium::Screens::rowHeight/2);
     }
+    if(screens.first>0)label("^",94,2,rgb(123,217,227));
+    if(screens.first+aquarium::Screens::visible<aquarium::Screens::count)label("v",379,2,rgb(123,217,227));
+    label(String(screens.selected+1)+" / "+String(aquarium::Screens::count)+"   SWIPE UP / DOWN",423,2,rgb(150,174,191));
     label("YELLOW: NEXT   BLUE: OPEN",399,2,rgb(231,203,100));
   } else if(screens.tank()) {
     medaka::renderScene();return;
@@ -320,20 +343,20 @@ void render() {
   } else if(screens.paradise()) {
     paradise::paint();return;
   } else if(screens.weather()) {
-    if(!weatherDetails){paintWeatherFace();return;}
-    label("OSAKA WEATHER",65,4,rgb(150,200,225));
-    const char* state=weatherBusy?"UPDATING":networkState==1?"CONNECTING":networkState==4?"NO WI-FI / RETRY":
-      weatherResult==4?"WAITING FOR CLOCK":weatherResult==3?"UPDATE FAILED / LAST DATA":
-      !forecast.valid?"WAITING FOR FORECAST":weather::stale(forecast,millis(),time(nullptr))?"STALE / LAST FORECAST":"CURRENT / 3-DAY FORECAST";
-    label(state,100,2,rgb(231,203,100));
-    if(forecast.valid){
-      frame.setTextSize(2);label(String(forecast.temperature,1)+" C",149,4);frame.setTextSize(1);
-      label(weather::description(forecast.code),194,4,rgb(123,217,227));
-      label("DATE     HIGH / LOW      RAIN MAX",230,2,rgb(150,174,191));
-      for(int i=0;i<3;++i){const auto& day=forecast.days[i];int y=257+i*44;frame.fillRoundRect(88,y-14,290,40,8,rgb(19,35,47));String rain=day.rain<0?String("--"):String(day.rain)+"%";label(String(day.date+5)+"    "+String(day.high,0)+" / "+String(day.low,0)+" C    "+rain,y,2);label(weather::description(day.code),y+17,2,rgb(150,174,191));}
-      label(String("As of ")+forecast.localTime+" JST",384,2,rgb(150,174,191));
-    }else{label("Waiting for Osaka weather",190,4);label("Saved Wi-Fi / iPhone hotspot",242);label("BLUE HOLD: Wi-Fi SETUP",291,2,rgb(231,203,100));}
-    label("Open-Meteo.com",410,2,rgb(150,174,191));
+    paintWeatherFace();return;
+  } else if(screens.steps()) {
+    label("STEPS",92,4,rgb(123,217,227));
+    label("POCKET / ADAPTIVE",128,2,rgb(150,174,191));
+    unsigned spm=steps.cadence(millis());
+    label(spm?String(spm)+" STEPS / MIN":"SINCE RESET",157,2,rgb(123,217,227));
+    frame.setTextSize(steps.count<1000000?3:2);
+    label(String(steps.count),225,4);frame.setTextSize(1);
+    label(!medaka::imu?"IMU UNAVAILABLE":stepIdle.eco?"STILL / ECO MONITOR":"COUNTING IN BACKGROUND",299,2,rgb(123,217,227));
+    label(!stepStorage?"STORAGE UNAVAILABLE":stepSaveFailed?"SAVE FAILED / RETRYING":"SAVED EVERY 60 SECONDS",331,2,rgb(231,203,100));
+    const char* sensitivity[]={"HIGH","NORMAL","LOW"};
+    label(String("YELLOW: SENS ")+sensitivity[steps.sensitivity()],354,2,rgb(150,174,191));
+    label("HOLD BLUE: RESET STEPS",382,2,rgb(231,203,100));
+    label("HOLD YELLOW: APPS",405,2,rgb(150,174,191));
   } else if(screens.battery()) {
     uint16_t accent=level>=0&&level<=20?rgb(235,158,85):rgb(113,207,176);
     label("BATTERY",103,4,rgb(159,194,183));
@@ -391,6 +414,7 @@ void render() {
 }
 void requestSetup(){screens.app=aquarium::App::Wifi;screens.menu=false;wantNetwork=false;offTicket++;setupPending=true;}
 void openApps(){
+  if(screens.paradise())paradise::leave();
   setupPending=false;
   if(setupMode)stopPortal();
   wantNetwork=false;
@@ -400,7 +424,7 @@ void launchApp(uint32_t now){
   screens.launch();energy.wake(now);
   if(screens.app==aquarium::App::Wifi)requestSetup();
   if(screens.dollar()){weatherMode=false;fetchRequested=true;lastRequest=now;}
-  if(screens.weather()){weatherDetails=false;weatherMode=true;fetchRequested=false;}
+  if(screens.weather()){weatherWakePending=true;weatherMode=true;fetchRequested=false;}
   if(screens.tank())medaka::enter(now);
   if(screens.paradise())paradise::enter();
   if(screens.location()&&locationConfigured()){showLocationQr=false;locationState=1;locationRequested=true;}
@@ -411,7 +435,13 @@ void setup(){
   frame.setColorDepth(16);frame.setPsram(true);ready=frame.createSprite(466,466)!=nullptr;
   quotes=xQueueCreate(1,sizeof(Quote));forecasts=xQueueCreate(1,sizeof(weather::Forecast));locationFixes=xQueueCreate(1,sizeof(location::Fix));mapMutex=xSemaphoreCreateMutex();
   if(!ready||!quotes||!forecasts||!locationFixes||!mapMutex){ready=false;M5.Display.drawString("Memory allocation failed",100,233);return;}
-  medaka::imu=M5.Imu.isEnabled();pomodoro::begin();paradise::begin();
+  medaka::imu=M5.Imu.isEnabled();pomodoro::begin();
+  stepStorage=stepPrefs.begin("pedometer",false);
+  if(stepStorage){
+    steps.count=savedSteps=stepPrefs.getUInt("count",0);
+    steps.setSensitivity(stepPrefs.getUChar("sensitivity",1));
+    savedSensitivity=steps.sensitivity();
+  }
   setCpuFrequencyMhz(80);WiFi.mode(WIFI_OFF);WiFi.persistent(false);
   Preferences prefs;prefs.begin("fx-wifi",true);String stored=prefs.getString("networks");JsonDocument doc;
   if(!stored.isEmpty()&&!deserializeJson(doc,stored)){
@@ -425,23 +455,42 @@ void setup(){
 }
 void loop(){
   M5.update();if(!ready){delay(50);return;}
-  uint32_t now=millis();auto old=screens.app;bool wasMenu=screens.menu;
+  uint32_t now=millis();auto old=screens.app;bool wasMenu=screens.menu,wasSetup=setupMode;
   pomodoro::update(now);
-  paradise::update(now);
+  if(screens.paradise())paradise::update(now);
+  imuUpdated=false;
+  if(screens.tank()||screens.pomodoro())stepIdle.wake(now);
+  if(medaka::imu&&(screens.tank()||now-lastStepSample>=stepIdle.interval())){
+    lastStepSample=now;imuUpdated=M5.Imu.update();
+    if(imuUpdated){
+      auto data=M5.Imu.getImuData();
+      stepIdle.sample(now,data.accel.x,data.accel.y,data.accel.z,data.gyro.x,data.gyro.y,data.gyro.z);
+      if(!pomodoro::alarmActive)steps.sample(now,data.accel.x,data.accel.y,data.accel.z);
+      else {steps.restart();stepIdle.wake(now);}
+    }else stepIdle.wake(now);
+  }
+  if(now-lastStepSave>=60000)saveSteps(now);
   bool yellowHeld=M5.BtnA.wasHold(),yellowClick=M5.BtnA.wasClicked(),blueHeld=M5.BtnB.wasHold(),blueClick=M5.BtnB.wasClicked();
   auto touch=M5.Touch.getDetail();
-  bool interaction=M5.BtnA.wasPressed()||M5.BtnB.wasPressed()||touch.wasPressed()||yellowHeld||yellowClick||blueHeld||blueClick;
-  bool wasOff=appliedBrightness==0;if(interaction)energy.wake(now);
+  bool interaction=M5.BtnA.wasPressed()||M5.BtnB.wasPressed()||touch.wasPressed()||yellowHeld||yellowClick||blueHeld||blueClick||touch.wasFlicked()||touch.wasDragged();
+  bool wasOff=appliedBrightness==0;if(interaction){energy.wake(now);stepIdle.wake(now);}
   bool consumed=false;
   if(yellowHeld){openApps();consumed=true;}
   else if(screens.menu){
     consumed=true;
     if(yellowClick)screens.next();
     else if(blueClick)launchApp(now);
+    else if((touch.wasFlicked()||touch.wasDragged())&&!wasOff){
+      if(touch.distanceY()<=-30)screens.scroll(1);
+      else if(touch.distanceY()>=30)screens.scroll(-1);
+    }
     else if(touch.wasClicked()&&!wasOff){
-      int row=aquarium::Screens::hit(touch.x,touch.y);
+      int row=screens.hit(touch.x,touch.y);
       if(row>=0){screens.selected=row;launchApp(now);}
     }
+  }else if(screens.steps()){
+    if(blueHeld){steps.reset();saveSteps(now);}
+    else if(yellowClick){steps.setSensitivity((steps.sensitivity()+1)%3);saveSteps(now);}
   }else if(screens.tank()){
     if(yellowClick)medaka::world.feed(155);
     if(blueClick)medaka::world.feed(311);
@@ -458,10 +507,10 @@ void loop(){
     else if(blueClick)pomodoro::action('r');
     if(touch.wasClicked())pomodoro::touch(touch.x,touch.y);
   }else if((screens.dollar()||screens.weather())&&(blueHeld||touch.wasHold())){requestSetup();consumed=true;}
-  if(screens.weather()&&(blueClick||touch.wasClicked())){weatherDetails=!weatherDetails;consumed=true;}
-  if(setupPending&&offAck==offTicket)startPortal();
-  if(setupMode){server.handleClient();if(now-portalStarted>=120000){stopPortal();screens.openMenu();}}
-  bool screenChanged=old!=screens.app||wasMenu!=screens.menu;
+  if(screens.weather()&&wasOff&&interaction)weatherWakePending=true;
+  if(setupPending&&offAck==offTicket){startPortal();now=millis();}
+  else if(setupMode){server.handleClient();now=millis();if(portalTimer.expired(now)){stopPortal();now=millis();screens.openMenu();}}
+  bool screenChanged=old!=screens.app||wasMenu!=screens.menu||wasSetup!=setupMode;
   if(screenChanged&&old==aquarium::App::Location&&!screens.location()){
     xSemaphoreTake(mapMutex,portMAX_DELAY);free(mapJpeg);mapJpeg=nullptr;mapJpegSize=0;xSemaphoreGive(mapMutex);
     currentFix=location::Fix{};showLocationQr=false;locationState=0;
@@ -471,15 +520,15 @@ void loop(){
   if(!screens.pomodoro()||screenChanged)motionWake.reset();
   if(screens.pomodoro()&&medaka::imu&&now-lastMotionSample>=50){
     lastMotionSample=now;
-    if(M5.Imu.update()){
+    if(imuUpdated){
       auto data=M5.Imu.getImuData();
       motionWoke=motionWake.sample(data.accel.x,data.accel.y,data.accel.z,data.gyro.x,data.gyro.y,data.gyro.z);
       if(motionWoke)energy.wake(now);
     }
   }
-  if(restartAt&&int32_t(now-restartAt)>=0)ESP.restart();
+  if(restartAt&&int32_t(now-restartAt)>=0){saveSteps(now);ESP.restart();}
   if(now-lastBattery>=30000||lastBattery==0||screenChanged){lastBattery=now;charging=M5.Power.isCharging()==m5::Power_Class::is_charging_t::is_charging;level=battery.update(M5.Power.getBatteryLevel(),charging);}
-  int brightness=screens.tank()?medaka::energy.brightness(false):energy.brightness(now,level,charging,setupMode||setupPending);
+  int brightness=screens.tank()?medaka::energy.brightness(false):energy.brightness(now,level,charging&&!screens.weather(),setupMode||setupPending);
   if(screens.paradise()&&brightness>15)brightness=std::min(brightness,int(paradise::state.brightness));
   if(brightness!=appliedBrightness){appliedBrightness=brightness;if(brightness==0)M5.Display.sleep();else{M5.Display.wakeup();M5.Display.setBrightness(brightness);}}
   uint32_t interval=energy.refresh(level,charging);
@@ -494,11 +543,14 @@ void loop(){
   if(viewing&&interval&&now-lastRequest>=interval){fetchRequested=true;lastRequest=now;}
   bool weatherVisible=screens.weather()&&brightness>0;
   if(weatherVisible){
-    weatherMode=true;bool refreshClick=!consumed&&yellowClick;
-    if(!weatherBusy&&!fetchRequested&&weatherRefresh.due(forecast,now,time(nullptr),refreshClick)){
-      if(!hasNetwork)requestSetup();else{weatherRefresh.requested(now);fetchRequested=true;}
+    weatherMode=true;
+    bool refreshClick=!consumed&&(yellowClick||blueClick||touch.wasClicked());
+    if(!weatherBusy&&!fetchRequested&&weatherRefresh.due(forecast,now,time(nullptr),refreshClick,weatherWakePending)){
+      if(!hasNetwork)requestSetup();
+      else {weatherRefresh.requested(now);fetchRequested=true;weatherWakePending=false;}
     }
   }
+  if(screens.weather()&&brightness==0)fetchRequested=false;
   bool locating=screens.location()&&locationConfigured()&&(locationRequested||(locationState.load()>=1&&locationState.load()<=4));
   wantNetwork=hasNetwork&&((viewing&&(interval>0||fetchRequested||networkState==3))||
     (screens.weather()&&brightness>0&&(fetchRequested||weatherBusy))||locating);
@@ -510,12 +562,13 @@ void loop(){
   if(Serial.available()){
     char command=Serial.read();
     if(command=='P'){openApps();screens.selected=static_cast<int>(aquarium::App::Paradise);launchApp(now);render();}
+    else if(command=='W'){openApps();screens.selected=static_cast<int>(aquarium::App::Weather);launchApp(now);render();}
     else if(command=='F'){
       Serial.print("FRAME_RGB 466 466\n");
       uint8_t row[466*3];
       for(int y=0;y<466;++y){frame.readRectRGB(0,y,466,1,row);Serial.write(row,sizeof(row));}
     }
-    else if(command=='?')Serial.printf("FX HOTSPOT version=%s wifi=%d network=%d state=%d quote=%d battery=%d charging=%d brightness=%d screen=%s heap=%u http=%d api=%d cpu=%u weather=%d weather_http=%d pet_stage=%u pet_level=%u pet_saved=%u\n",kFirmwareVersion,WiFi.getMode()!=WIFI_OFF,selectedNetwork.load(),networkState.load(),quote.received!=0,level,charging,appliedBrightness,screens.name(),ESP.getFreeHeap(),lastHttpStatus.load(),lastApiStatus.load(),getCpuFrequencyMhz(),forecast.valid,weatherHttp.load(),paradise::state.stage,paradise::state.level,paradise::sequence);
+    else if(command=='?')Serial.printf("FX HOTSPOT version=%s wifi=%d network=%d state=%d quote=%d battery=%d charging=%d brightness=%d screen=%s heap=%u http=%d api=%d cpu=%u weather=%d weather_http=%d pet_stage=%u pet_level=%u pet_saved=%u steps=%u steps_saved=%u step_spm=%u step_gate=%.3f step_sensitivity=%u step_eco=%d step_poll_ms=%u\n",kFirmwareVersion,WiFi.getMode()!=WIFI_OFF,selectedNetwork.load(),networkState.load(),quote.received!=0,level,charging,appliedBrightness,screens.name(),ESP.getFreeHeap(),lastHttpStatus.load(),lastApiStatus.load(),getCpuFrequencyMhz(),forecast.valid,weatherHttp.load(),paradise::state.stage,paradise::state.level,paradise::sequence,steps.count,savedSteps,steps.cadence(now),steps.threshold(),steps.sensitivity(),stepIdle.eco,stepIdle.interval());
   }
-  delay(screens.tank()?medaka::energy.loopDelay():brightness?20:50);
+  delay(screens.tank()?medaka::energy.loopDelay():20);
 }

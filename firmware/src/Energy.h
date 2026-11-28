@@ -7,6 +7,7 @@ struct Energy {
     if(setup)return 90;
     if(charging)return 120;
     uint32_t idle=now-activity;
+    if(idle>=0x80000000u)idle=0;
     if(idle>=30000)return 0;
     if(idle>=15000)return 15;
     return level>=0&&level<=20?40:80;
